@@ -5,9 +5,13 @@
 # Usage:
 #   curl -fsSL https://autarkizecloud.github.io/gw/install | sudo bash
 #
-# The script asks for the plant ID, the serial number, the Thing Group and the plant LAN.
-# The sign-in uses the device code of IAM Identity Center. The script shows the sign-in URL as a QR code.
-# A person with the permission set Admin approves the sign-in on a different device.
+# The script asks for the commissioning code first. See ADR 0019.
+# - With a commissioning code, the script needs no AWS credentials. The action check of the Lambda commissioning-endpoint
+#   gives the bound values and presigned URLs of install.sh and authorized_keys. install.sh uses --fleet-provisioning.
+# - Without a commissioning code, the script asks for the plant ID, the serial number and the Thing Group.
+#   The sign-in uses the device code of IAM Identity Center. The script shows the sign-in URL as a QR code.
+#   A person with the permission set Admin approves the sign-in on a different device. install.sh uses --provision-direct.
+# In both cases, the script asks for the plant LAN.
 set -euo pipefail
 
 # These values come from infra/config/platform.ts and infra/lib/dev-gateway-stack.ts. A test compares them.
@@ -19,6 +23,9 @@ readonly AWS_REGION_OF_PLATFORM="eu-central-1"
 readonly GATEWAY_STACK_NAME="autarkize-dev-gateway"
 readonly INSTALL_SCRIPT_OUTPUT="InstallScriptS3Url"
 readonly AUTHORIZED_KEYS_OUTPUT="AuthorizedKeysS3Url"
+# The function URL of the Lambda commissioning-endpoint. See ADR 0019.
+# install.sh contains the same URL. A test compares them.
+readonly COMMISSIONING_ENDPOINT_URL="https://43zywibcaf355go6xtmjrdhowi0jnukz.lambda-url.eu-central-1.on.aws/"
 
 readonly GREENGRASS_ROOT="/greengrass/v2"
 readonly LOG_FILE="/var/log/autarkize-bootstrap.log"
@@ -98,7 +105,8 @@ confirm() {
 start_log() {
 	touch "$LOG_FILE"
 	chmod 0600 "$LOG_FILE"
-	# The log contains no credentials. The script reads the passwords without echo and does not print the AWS credentials.
+	# The log contains no credentials. The script reads the passwords without echo.
+	# It does not print the AWS credentials and the commissioning code.
 	exec > >(tee -a "$LOG_FILE") 2>&1
 	log "bootstrap.sh starts at $(date -u +%FT%TZ). The log is $LOG_FILE."
 }
@@ -142,9 +150,10 @@ update_package_lists() {
 }
 
 install_packages() {
-	log "Install the packages for the sign-in"
+	# jq reads the answer of the commissioning endpoint. unzip, gnupg and qrencode are for the sign-in with an approver.
+	log "Install the packages of bootstrap.sh"
 	DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-		ca-certificates curl unzip gnupg qrencode iproute2 openssh-client
+		ca-certificates curl jq unzip gnupg qrencode iproute2 openssh-client
 }
 
 install_aws_cli() {
@@ -189,6 +198,11 @@ ec2_instance_id() {
 		http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null || true
 }
 
+# The suggested plant LAN for the installation with a commissioning code. The dev gateway has no plant LAN.
+suggested_lan_cidr() {
+	[[ -n "$(ec2_instance_id)" ]] || default_lan_cidr
+}
+
 # The network of the interface with the default route, for example 192.168.10.0/24.
 default_lan_cidr() {
 	local interface
@@ -203,6 +217,22 @@ serial=""
 thing_group=""
 lan_cidr=""
 thing_name=""
+
+# The plant LAN can open Grafana on the gateway. The parameter is the suggested value. Empty suggests none.
+ask_lan_cidr() {
+	local LC_ALL=C
+	local default_lan="$1"
+	while :; do
+		lan_cidr="$(ask "Plant LAN that can open Grafana on port 3000 ('-' for none)" "${default_lan:--}")"
+		if [[ "$lan_cidr" == "-" ]]; then
+			lan_cidr=""
+			break
+		fi
+		[[ "$lan_cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] && break
+		echo "The plant LAN must be an IPv4 CIDR, for example 192.168.10.0/24, or '-'."
+	done
+	echo "Plant LAN:   ${lan_cidr:-none (the firewall blocks all inbound traffic)}"
+}
 
 # The rules are the same as in install.sh. The script asks again after an invalid value.
 ask_parameters() {
@@ -234,15 +264,7 @@ ask_parameters() {
 		[[ "$thing_group" =~ ^(dev|prod)$ ]] && break
 		echo "The Thing Group must be dev or prod."
 	done
-	while :; do
-		lan_cidr="$(ask "Plant LAN that can open Grafana on port 3000 ('-' for none)" "${default_lan:--}")"
-		if [[ "$lan_cidr" == "-" ]]; then
-			lan_cidr=""
-			break
-		fi
-		[[ "$lan_cidr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] && break
-		echo "The plant LAN must be an IPv4 CIDR, for example 192.168.10.0/24, or '-'."
-	done
+	ask_lan_cidr "$default_lan"
 
 	thing_name="gw-${plant_id}_${serial}"
 	((${#thing_name} <= 128)) || fail "The Thing name is longer than 128 characters: $thing_name"
@@ -250,9 +272,77 @@ ask_parameters() {
 	echo
 	echo "Thing name:  $thing_name"
 	echo "Thing Group: $thing_group"
-	echo "Plant LAN:   ${lan_cidr:-none (the firewall blocks all inbound traffic)}"
 	echo
 	confirm "Install the gateway with these values?" || fail "Stopped. No change in AWS."
+}
+
+commissioning_code=""
+install_script_url=""
+authorized_keys_url=""
+
+# Calls the action check of the Lambda commissioning-endpoint. check does not consume the commissioning code.
+# Returns 1 if the endpoint refuses the commissioning code. Then the script asks again.
+check_commissioning_code() {
+	local LC_ALL=C
+	local answer="$work_dir/check.json" status message
+	status="$(curl --silent --show-error --max-time 30 \
+		--header 'content-type: application/json' \
+		--data "{\"action\":\"check\",\"code\":\"${commissioning_code}\"}" \
+		--output "$answer" --write-out '%{http_code}' \
+		"$COMMISSIONING_ENDPOINT_URL")" ||
+		fail "The commissioning endpoint does not answer. Check the internet connection of the gateway."
+	if [[ "$status" != "200" ]]; then
+		message="$(jq --raw-output '.message // empty' "$answer" 2>/dev/null || true)"
+		rm -f "$answer"
+		if [[ "$status" == "403" ]]; then
+			echo "${message:-The commissioning endpoint refused the commissioning code.}"
+			return 1
+		fi
+		fail "The commissioning endpoint has an error (HTTP ${status}): ${message:-no message}. Start bootstrap.sh again later."
+	fi
+	jq --exit-status 'type == "object"' "$answer" >/dev/null 2>&1 ||
+		fail "The answer of the commissioning endpoint is not valid JSON. Tell the platform team."
+	plant_id="$(jq --raw-output '.plantId // empty' "$answer")"
+	serial="$(jq --raw-output '.serial // empty' "$answer")"
+	thing_group="$(jq --raw-output '.thingGroup // empty' "$answer")"
+	thing_name="$(jq --raw-output '.thingName // empty' "$answer")"
+	install_script_url="$(jq --raw-output '.installScriptUrl // empty' "$answer")"
+	authorized_keys_url="$(jq --raw-output '.authorizedKeysUrl // empty' "$answer")"
+	rm -f "$answer"
+	# install.sh checks the values again with the same rules.
+	[[ "$plant_id" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || fail "The commissioning code has an invalid plant ID: $plant_id"
+	[[ "$serial" =~ ^[A-Za-z0-9-]+$ ]] || fail "The commissioning code has an invalid serial number: $serial"
+	[[ "$thing_group" =~ ^(dev|prod)$ ]] || fail "The commissioning code has an invalid Thing Group: $thing_group"
+	[[ "$thing_name" == "gw-${plant_id}_${serial}" ]] ||
+		fail "The Thing name of the commissioning code does not agree with the plant ID and the serial number: $thing_name"
+}
+
+# The commissioning code binds the plant ID, the serial number and the Thing Group. See ADR 0019.
+# An empty commissioning code selects the sign-in with an approver.
+ask_commissioning_code() {
+	local LC_ALL=C
+	echo
+	echo "Type the commissioning code from the platform team. Without a commissioning code, an approver must approve a sign-in."
+	while :; do
+		commissioning_code="$(ask "Commissioning code (empty for the sign-in with an approver)")"
+		[[ -n "$commissioning_code" ]] || return 0
+		# The Lambda commissioning-endpoint checks the characters of Crockford Base32. The script checks only the format.
+		# Thus, the commissioning code is safe in the JSON body of the request.
+		if [[ ! "$commissioning_code" =~ ^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$ ]]; then
+			echo "The commissioning code must have the format XXXX-XXXX."
+			continue
+		fi
+		check_commissioning_code && break
+	done
+	echo
+	echo "Thing name:  $thing_name"
+	echo "Thing Group: $thing_group"
+}
+
+# The person makes sure that the commissioning code is for this gateway.
+confirm_bound_values() {
+	echo "Compare the serial number $serial with the label of the hardware."
+	confirm "Install this gateway as $thing_name in the Thing Group $thing_group?" || fail "Stopped. No change in AWS."
 }
 
 work_dir=""
@@ -331,13 +421,38 @@ download_files() {
 	aws s3 cp --no-progress "$authorized_keys_url" "$work_dir/authorized_keys"
 }
 
+# The presigned URLs of the answer of check give the files of the bound environment. They need no AWS credentials.
+download_files_with_code() {
+	[[ "$install_script_url" == https://* && "$authorized_keys_url" == https://* ]] ||
+		fail "The answer of the commissioning endpoint has no presigned URLs of install.sh and authorized_keys."
+	log "Download install.sh and authorized_keys of the Thing Group $thing_group"
+	download_presigned "$install_script_url" install.sh
+	download_presigned "$authorized_keys_url" authorized_keys
+}
+
+download_presigned() {
+	local url="$1" file="$2"
+	curl --fail --silent --show-error --location --max-time 60 --output "$work_dir/$file" "$url" ||
+		fail "The download of $file failed. The presigned URLs are valid for 15 minutes. Start bootstrap.sh again. If the error stays, tell the platform team."
+}
+
 run_install_script() {
-	local arguments=(--provision-direct --plant-id "$plant_id" --serial "$serial" --thing-group "$thing_group"
-		--authorized-keys "$work_dir/authorized_keys")
+	local arguments
+	if [[ -n "$commissioning_code" ]]; then
+		arguments=(--fleet-provisioning --commissioning-code "$commissioning_code")
+	else
+		arguments=(--provision-direct --plant-id "$plant_id" --serial "$serial" --thing-group "$thing_group")
+	fi
+	arguments+=(--authorized-keys "$work_dir/authorized_keys")
 	if [[ -n "$lan_cidr" ]]; then
 		arguments+=(--lan-cidr "$lan_cidr")
 	fi
-	log "Run install.sh ${arguments[*]}"
+	# The log does not contain the commissioning code.
+	local shown="${arguments[*]}"
+	if [[ -n "$commissioning_code" ]]; then
+		shown="${shown//"$commissioning_code"/XXXX-XXXX}"
+	fi
+	log "Run install.sh $shown"
 	if ! bash "$work_dir/install.sh" "${arguments[@]}"; then
 		if [[ -e "$GREENGRASS_ROOT" ]]; then
 			fail "install.sh failed. $GREENGRASS_ROOT exists. Read $LOG_FILE. Before a new start, see gateway/README.md."
@@ -370,16 +485,27 @@ main() {
 	start_log
 	update_package_lists
 	install_packages
-	install_aws_cli
-	ask_parameters
 
 	work_dir="$(mktemp -d)"
 	aws_home="$work_dir/home"
 	trap cleanup EXIT
-	sign_in
-	download_files
+	ask_commissioning_code
+	if [[ -n "$commissioning_code" ]]; then
+		confirm_bound_values
+		download_files_with_code
+		ask_lan_cidr "$(suggested_lan_cidr)"
+	else
+		install_aws_cli
+		ask_parameters
+		sign_in
+		download_files
+	fi
 	run_install_script
 	finish
 }
 
-main "$@"
+# The tests source this file and call single functions. Then main does not run.
+# "curl | sudo bash" gives the script on stdin. Then BASH_SOURCE is empty.
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+	main "$@"
+fi
