@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prepares a gateway and runs install.sh. A person runs this script on the gateway without copy and paste.
-# See "Install a gateway with bootstrap.sh" in gateway/README.md.
+# See gateway/runbook.md and "bootstrap.sh" in gateway/README.md.
 #
 # Usage:
 #   curl -fsSL https://autarkizecloud.github.io/gw/install | sudo bash
