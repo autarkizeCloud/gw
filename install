@@ -86,6 +86,26 @@ warn() {
 	echo "bootstrap.sh: WARNING: $*" >&2
 }
 
+# unattended-upgrades and apt-daily can hold the locks of apt, for example on a new machine.
+# Each apt-get call of the script uses this function. It waits a maximum of 10 minutes for the locks.
+# DPkg::Lock::Timeout applies only to the dpkg lock. Thus, the function also tries again after an error about a lock.
+apt-get() {
+	local output status waited=0
+	output="$(mktemp)"
+	while :; do
+		status=0
+		command apt-get -o DPkg::Lock::Timeout=600 "$@" 2>&1 | tee "$output" || status=$?
+		if ((status != 0 && waited < 600)) && grep -q "Could not get lock" "$output"; then
+			echo "A different process uses apt. apt-get tries again in 10 seconds."
+			sleep 10
+			waited=$((waited + 10))
+			continue
+		fi
+		rm -f "$output"
+		return "$status"
+	done
+}
+
 # "curl | sudo bash" gives the script on stdin. Thus, each question reads from the terminal.
 ask() {
 	local prompt="$1" default="${2:-}" answer
