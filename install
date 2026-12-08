@@ -5,24 +5,12 @@
 # Usage:
 #   curl -fsSL https://autarkizecloud.github.io/gw/install | sudo bash
 #
-# The script asks for the commissioning code first. See ADR 0019.
-# - With a commissioning code, the script needs no AWS credentials. The action check of the Lambda commissioning-endpoint
-#   gives the bound values and presigned URLs of install.sh and authorized_keys. install.sh uses --fleet-provisioning.
-# - Without a commissioning code, the script asks for the plant ID, the serial number and the Thing Group.
-#   The sign-in uses the device code of IAM Identity Center. The script shows the sign-in URL as a QR code.
-#   A person with the permission set Admin approves the sign-in on a different device. install.sh uses --provision-direct.
-# In both cases, the script asks for the plant LAN.
+# The script asks for the commissioning code first. See ADR 0019. The script needs no AWS credentials.
+# The action check of the Lambda commissioning-endpoint gives the bound values and presigned URLs of install.sh and
+# authorized_keys. Then the script asks for the plant LAN.
+# At the end, the script runs install.sh with the commissioning code.
 set -euo pipefail
 
-# These values come from infra/config/platform.ts and infra/lib/dev-gateway-stack.ts. A test compares them.
-readonly SSO_START_URL="https://autarkize.awsapps.com/start"
-readonly SSO_REGION="eu-central-1"
-readonly PLATFORM_ACCOUNT_ID="198350647425"
-readonly SSO_ROLE_NAME="Admin"
-readonly AWS_REGION_OF_PLATFORM="eu-central-1"
-readonly GATEWAY_STACK_NAME="autarkize-dev-gateway"
-readonly INSTALL_SCRIPT_OUTPUT="InstallScriptS3Url"
-readonly AUTHORIZED_KEYS_OUTPUT="AuthorizedKeysS3Url"
 # The function URL of the Lambda commissioning-endpoint. See ADR 0019.
 # install.sh contains the same URL. A test compares them.
 readonly COMMISSIONING_ENDPOINT_URL="https://43zywibcaf355go6xtmjrdhowi0jnukz.lambda-url.eu-central-1.on.aws/"
@@ -35,44 +23,6 @@ readonly BECKHOFF_APT_SERVERS=(deb.beckhoff.com deb-mirror.beckhoff.com)
 # The default user of Beckhoff RT Linux. Its default password is "1".
 readonly BECKHOFF_ADMIN_USER="Administrator"
 
-# The key that signs the AWS CLI. Source: "Installing or updating to the latest version of the AWS CLI" in the
-# AWS CLI user guide. The key expires on 2027-07-01. Then replace the key and the fingerprint.
-readonly AWS_CLI_KEY_FINGERPRINT="FB5DB77FD5C118B80511ADA8A6310ACC4672475C"
-
-aws_cli_public_key() {
-	cat <<'EOF'
------BEGIN PGP PUBLIC KEY BLOCK-----
-
-mQINBF2Cr7UBEADJZHcgusOJl7ENSyumXh85z0TRV0xJorM2B/JL0kHOyigQluUG
-ZMLhENaG0bYatdrKP+3H91lvK050pXwnO/R7fB/FSTouki4ciIx5OuLlnJZIxSzx
-PqGl0mkxImLNbGWoi6Lto0LYxqHN2iQtzlwTVmq9733zd3XfcXrZ3+LblHAgEt5G
-TfNxEKJ8soPLyWmwDH6HWCnjZ/aIQRBTIQ05uVeEoYxSh6wOai7ss/KveoSNBbYz
-gbdzoqI2Y8cgH2nbfgp3DSasaLZEdCSsIsK1u05CinE7k2qZ7KgKAUIcT/cR/grk
-C6VwsnDU0OUCideXcQ8WeHutqvgZH1JgKDbznoIzeQHJD238GEu+eKhRHcz8/jeG
-94zkcgJOz3KbZGYMiTh277Fvj9zzvZsbMBCedV1BTg3TqgvdX4bdkhf5cH+7NtWO
-lrFj6UwAsGukBTAOxC0l/dnSmZhJ7Z1KmEWilro/gOrjtOxqRQutlIqG22TaqoPG
-fYVN+en3Zwbt97kcgZDwqbuykNt64oZWc4XKCa3mprEGC3IbJTBFqglXmZ7l9ywG
-EEUJYOlb2XrSuPWml39beWdKM8kzr1OjnlOm6+lpTRCBfo0wa9F8YZRhHPAkwKkX
-XDeOGpWRj4ohOx0d2GWkyV5xyN14p2tQOCdOODmz80yUTgRpPVQUtOEhXQARAQAB
-tCFBV1MgQ0xJIFRlYW0gPGF3cy1jbGlAYW1hem9uLmNvbT6JAlQEEwEIAD4CGwMF
-CwkIBwIGFQoJCAsCBBYCAwECHgECF4AWIQT7Xbd/1cEYuAURraimMQrMRnJHXAUC
-akV0ygUJDqP4lQAKCRCmMQrMRnJHXFHjD/9eyZLYcKuQOlLvtqSDtUBiEZf6ZZjM
-i3ygYH8rJNtuToUH+HvSpe819urJCquXhDrlK6N+aqW0hCLtNABJG/vsafIgvIYJ
-hSGgpgtNnQyMV1jViRWqPjbouw8OkYKBThUfT1i2Y+wn58ifs6ODBCmTexWtXspA
-Si+Gt49xDOW0APmbOPnI+a4HJW6tVEo6MWS0WjzpiBayR3d1A4pt4YrPfSdDgpLo
-h2SLQqlRqvvVZJaWBjhkErNFpfsBA06sDcPEOb0G8LBUbR4WOcdvhe5LubJbZuxC
-AG9kNPCVeQP1ixwjgjXKysaxeQ6rv0VzIQgRp6tLVLWhy6AKDNvLjFSsmXZ1Wl08
-Y/RlOHXlzLuQMRE6sR1wOdRxc9TsrNWTGiBK65cvSWOy03JeBkQQ8pesqltiyxI9
-U21kkgiXtTSKNGfKK8pO27D81YANhRqPK7iTp6kuFiY2WtOg90KTMNlIT+Ff85Y2
-b1rHj6Z0SrCkJujhWk3IBPic/wJgz01LEc/OAdUPlby90RJZcIBhSlWhT7mXnXIO
-c0HWlNQrns2s3CTyYwZSiSlYe9ApeLwhjDo8NhbFuCAy61l6O5UsR4AfZxx/rGKv
-2wFb1/RN/P4gNe6vmxZAPjR0AQcwD3tc2McimOLr/22kmPz8IH3I0X7WoSFr0Biz
-E91G7bb0hOb/cA==
-=knv7
------END PGP PUBLIC KEY BLOCK-----
-EOF
-}
-
 fail() {
 	echo "bootstrap.sh: $*" >&2
 	exit 1
@@ -80,10 +30,6 @@ fail() {
 
 log() {
 	echo "==> $*"
-}
-
-warn() {
-	echo "bootstrap.sh: WARNING: $*" >&2
 }
 
 # unattended-upgrades and apt-daily can hold the locks of apt, for example on a new machine.
@@ -126,7 +72,7 @@ start_log() {
 	touch "$LOG_FILE"
 	chmod 0600 "$LOG_FILE"
 	# The log contains no credentials. The script reads the passwords without echo.
-	# It does not print the AWS credentials and the commissioning code.
+	# It does not print the commissioning code.
 	exec > >(tee -a "$LOG_FILE") 2>&1
 	log "bootstrap.sh starts at $(date -u +%FT%TZ). The log is $LOG_FILE."
 }
@@ -170,43 +116,10 @@ update_package_lists() {
 }
 
 install_packages() {
-	# jq reads the answer of the commissioning endpoint. unzip, gnupg and qrencode are for the sign-in with an approver.
+	# jq reads the answer of the commissioning endpoint.
 	log "Install the packages of bootstrap.sh"
 	DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
-		ca-certificates curl jq unzip gnupg qrencode iproute2 openssh-client
-}
-
-install_aws_cli() {
-	if command -v aws >/dev/null; then
-		local version
-		version="$(aws --version 2>&1)"
-		[[ "$version" == aws-cli/2.* ]] || fail "The AWS CLI is not version 2: $version. Remove it and start again."
-		log "The AWS CLI exists: $version"
-		return
-	fi
-
-	local arch
-	arch="$(uname -m)"
-	[[ "$arch" == "x86_64" || "$arch" == "aarch64" ]] || fail "The AWS CLI is not available for $arch."
-
-	log "Install the AWS CLI for $arch"
-	local dir
-	dir="$(mktemp -d)"
-	local url="https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip"
-	curl --fail --silent --show-error --location --output "$dir/awscliv2.zip" "$url"
-	curl --fail --silent --show-error --location --output "$dir/awscliv2.sig" "$url.sig"
-
-	# A keyring with only the key of the AWS CLI. Thus, only this key can give a valid signature.
-	install -d -m 0700 "$dir/gnupg"
-	aws_cli_public_key | gpg --homedir "$dir/gnupg" --batch --quiet --import
-	gpg --homedir "$dir/gnupg" --batch --status-fd 1 --verify "$dir/awscliv2.sig" "$dir/awscliv2.zip" 2>/dev/null |
-		grep -q "^\[GNUPG:\] VALIDSIG $AWS_CLI_KEY_FINGERPRINT " ||
-		fail "The signature of the AWS CLI is not valid. The script does not install it."
-
-	unzip -q "$dir/awscliv2.zip" -d "$dir"
-	"$dir/aws/install"
-	rm -rf "$dir"
-	log "The AWS CLI is installed: $(aws --version 2>&1)"
+		ca-certificates curl jq iproute2 openssh-client
 }
 
 # The dev gateway is an EC2 instance. IMDS gives its instance ID. Other machines give no answer.
@@ -218,7 +131,7 @@ ec2_instance_id() {
 		http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null || true
 }
 
-# The suggested plant LAN for the installation with a commissioning code. The dev gateway has no plant LAN.
+# The suggested plant LAN. The dev gateway has no plant LAN.
 suggested_lan_cidr() {
 	[[ -n "$(ec2_instance_id)" ]] || default_lan_cidr
 }
@@ -252,48 +165,6 @@ ask_lan_cidr() {
 		echo "The plant LAN must be an IPv4 CIDR, for example 192.168.10.0/24, or '-'."
 	done
 	echo "Plant LAN:   ${lan_cidr:-none (the firewall blocks all inbound traffic)}"
-}
-
-# The rules are the same as in install.sh. The script asks again after an invalid value.
-ask_parameters() {
-	local LC_ALL=C
-	local instance_id default_plant_id="" default_serial="" default_thing_group="prod" default_lan=""
-	instance_id="$(ec2_instance_id)"
-	if [[ -n "$instance_id" ]]; then
-		log "This machine is the EC2 instance $instance_id. The script suggests the values of the dev gateway."
-		default_plant_id="simulated-plant"
-		default_serial="ec2-$instance_id"
-		default_thing_group="dev"
-	else
-		default_lan="$(default_lan_cidr)"
-	fi
-
-	echo
-	while :; do
-		plant_id="$(ask "Plant ID, for example stuttgart-2" "$default_plant_id")"
-		[[ "$plant_id" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] && break
-		echo "The plant ID must be in kebab-case: lowercase letters, digits and '-'."
-	done
-	while :; do
-		serial="$(ask "Serial number, as on the label of the hardware" "$default_serial")"
-		[[ "$serial" =~ ^[A-Za-z0-9-]+$ ]] && break
-		echo "The serial number can contain only letters, digits and '-'."
-	done
-	while :; do
-		thing_group="$(ask "Thing Group (dev or prod)" "$default_thing_group")"
-		[[ "$thing_group" =~ ^(dev|prod)$ ]] && break
-		echo "The Thing Group must be dev or prod."
-	done
-	ask_lan_cidr "$default_lan"
-
-	thing_name="gw-${plant_id}_${serial}"
-	((${#thing_name} <= 128)) || fail "The Thing name is longer than 128 characters: $thing_name"
-
-	echo
-	echo "Thing name:  $thing_name"
-	echo "Thing Group: $thing_group"
-	echo
-	confirm "Install the gateway with these values?" || fail "Stopped. No change in AWS."
 }
 
 commissioning_code=""
@@ -338,14 +209,13 @@ check_commissioning_code() {
 }
 
 # The commissioning code binds the plant ID, the serial number and the Thing Group. See ADR 0019.
-# An empty commissioning code selects the sign-in with an approver.
+# The script asks again after an empty commissioning code or a commissioning code with an invalid format.
 ask_commissioning_code() {
 	local LC_ALL=C
 	echo
-	echo "Type the commissioning code from the platform team. Without a commissioning code, an approver must approve a sign-in."
+	echo "Type the commissioning code from the platform team."
 	while :; do
-		commissioning_code="$(ask "Commissioning code (empty for the sign-in with an approver)")"
-		[[ -n "$commissioning_code" ]] || return 0
+		commissioning_code="$(ask "Commissioning code")"
 		# The Lambda commissioning-endpoint checks the characters of Crockford Base32. The script checks only the format.
 		# Thus, the commissioning code is safe in the JSON body of the request.
 		if [[ ! "$commissioning_code" =~ ^[A-Za-z0-9]{4}-?[A-Za-z0-9]{4}$ ]]; then
@@ -366,79 +236,11 @@ confirm_bound_values() {
 }
 
 work_dir=""
-aws_home=""
-
-# The AWS CLI keeps the SSO configuration and the SSO cache in $HOME/.aws. A temporary HOME keeps them in work_dir.
-aws_sso() {
-	HOME="$aws_home" AWS_CONFIG_FILE="$aws_home/.aws/config" aws "$@"
-}
 
 cleanup() {
-	unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_CREDENTIAL_EXPIRATION
-	if [[ -n "$aws_home" && -d "$aws_home/.aws/sso" ]]; then
-		aws_sso sso logout >/dev/null 2>&1 || true
-	fi
 	if [[ -n "$work_dir" ]]; then
 		rm -rf "$work_dir"
 	fi
-}
-
-sign_in() {
-	install -d -m 0700 "$aws_home/.aws"
-	cat >"$aws_home/.aws/config" <<EOF
-[sso-session autarkize]
-sso_start_url = $SSO_START_URL
-sso_region = $SSO_REGION
-sso_registration_scopes = sso:account:access
-
-[profile gateway-install]
-sso_session = autarkize
-sso_account_id = $PLATFORM_ACCOUNT_ID
-sso_role_name = $SSO_ROLE_NAME
-region = $AWS_REGION_OF_PLATFORM
-EOF
-
-	log "Sign in with IAM Identity Center"
-	echo "1. Scan the QR code below with a phone."
-	echo "2. Send the URL to a person with the permission set $SSO_ROLE_NAME of the platform account."
-	echo "3. This person opens the URL, signs in and compares the code with the code below."
-	echo "The code expires after 10 minutes."
-	local columns
-	columns="$(stty size </dev/tty 2>/dev/null | awk '{ print $2 }')"
-	if [[ -n "$columns" ]] && ((columns < 100)); then
-		warn "The terminal has only $columns columns. If the QR code is not complete, make the font smaller."
-	fi
-	# The AWS CLI gives the URL to the command in BROWSER. qrencode shows the URL as a QR code in the terminal.
-	BROWSER="qrencode -t ansiutf8 -l L -m 2 %s" aws_sso sso login --profile gateway-install --use-device-code
-
-	# The Greengrass installer and install.sh get the credentials as environment variables.
-	local credentials
-	credentials="$(aws_sso configure export-credentials --profile gateway-install --format env)"
-	eval "$credentials"
-	export AWS_REGION="$AWS_REGION_OF_PLATFORM"
-	unset AWS_PROFILE
-
-	local arn
-	arn="$(aws sts get-caller-identity --query Arn --output text)"
-	[[ "$arn" == *":assumed-role/AWSReservedSSO_${SSO_ROLE_NAME}_"* ]] ||
-		fail "The sign-in did not give the permission set $SSO_ROLE_NAME: $arn"
-	log "Signed in as $arn"
-}
-
-stack_output() {
-	aws cloudformation describe-stacks --stack-name "$GATEWAY_STACK_NAME" \
-		--query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
-}
-
-download_files() {
-	log "Download install.sh and authorized_keys from the CloudFormation stack $GATEWAY_STACK_NAME"
-	local install_script_url authorized_keys_url
-	install_script_url="$(stack_output "$INSTALL_SCRIPT_OUTPUT")"
-	authorized_keys_url="$(stack_output "$AUTHORIZED_KEYS_OUTPUT")"
-	[[ "$install_script_url" == s3://* && "$authorized_keys_url" == s3://* ]] ||
-		fail "The CloudFormation stack $GATEWAY_STACK_NAME has no S3 paths of install.sh and authorized_keys."
-	aws s3 cp --no-progress "$install_script_url" "$work_dir/install.sh"
-	aws s3 cp --no-progress "$authorized_keys_url" "$work_dir/authorized_keys"
 }
 
 # The presigned URLs of the answer of check give the files of the bound environment. They need no AWS credentials.
@@ -457,21 +259,14 @@ download_presigned() {
 }
 
 run_install_script() {
-	local arguments
-	if [[ -n "$commissioning_code" ]]; then
-		arguments=(--fleet-provisioning --commissioning-code "$commissioning_code")
-	else
-		arguments=(--provision-direct --plant-id "$plant_id" --serial "$serial" --thing-group "$thing_group")
-	fi
-	arguments+=(--authorized-keys "$work_dir/authorized_keys")
+	local arguments=(--commissioning-code "$commissioning_code"
+		--authorized-keys "$work_dir/authorized_keys")
 	if [[ -n "$lan_cidr" ]]; then
 		arguments+=(--lan-cidr "$lan_cidr")
 	fi
 	# The log does not contain the commissioning code.
 	local shown="${arguments[*]}"
-	if [[ -n "$commissioning_code" ]]; then
-		shown="${shown//"$commissioning_code"/XXXX-XXXX}"
-	fi
+	shown="${shown//"$commissioning_code"/XXXX-XXXX}"
 	log "Run install.sh $shown"
 	if ! bash "$work_dir/install.sh" "${arguments[@]}"; then
 		if [[ -e "$GREENGRASS_ROOT" ]]; then
@@ -507,19 +302,11 @@ main() {
 	install_packages
 
 	work_dir="$(mktemp -d)"
-	aws_home="$work_dir/home"
 	trap cleanup EXIT
 	ask_commissioning_code
-	if [[ -n "$commissioning_code" ]]; then
-		confirm_bound_values
-		download_files_with_code
-		ask_lan_cidr "$(suggested_lan_cidr)"
-	else
-		install_aws_cli
-		ask_parameters
-		sign_in
-		download_files
-	fi
+	confirm_bound_values
+	download_files_with_code
+	ask_lan_cidr "$(suggested_lan_cidr)"
 	run_install_script
 	finish
 }
